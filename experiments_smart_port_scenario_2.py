@@ -33,6 +33,11 @@ RQ3: Robustness as the federation scales (n_orgs sweep) --> plot_rq3_*
         exp_timing --> results/scenario2_timing.csv
 RQ4: Privacy / coordination trade-off (disclosure ladder) --> plot_rq4_*
         exp_false_negative_analysis --> results/scenario2_false_negatives.csv
+        exp_disclosure_combinations --> results/rq4_disclosure_combinations.csv,
+            plot_rq4_combinations (every subset of exclusivity / latency /
+            freshness, under three workload mixes)
+RQ5: Priority grounding (disclosed criticality vs declared priority)
+        exp_priority_grounding --> results/rq5_priority_grounding_inflation*.csv
 
 Printable end-to-end demo on one concrete federation:
 - simulation_demo: SimPy trace, per-tick per-resource confusion-cell labels
@@ -81,6 +86,12 @@ STALENESS_REALLOC = 6.0
 
 #  Randomized organisation generator (with goal phase)
 # ===========================================================================
+# Probabilities of the three requirement types drawn by the generator.
+# The defaults reproduce the workload of the paper; the disclosure-granularity
+# experiment (RQ4) temporarily replaces them to test other workload mixes.
+REQ_MIX = {"exclusive": 0.18, "latency": 0.45, "freshness": 0.30}
+
+
 def goal_generator(org, name, resources, overlap, rng):
     """
     This function (a randomized version) creates a single leaf goal dictionary with randomly sampled attributes.
@@ -104,9 +115,9 @@ def goal_generator(org, name, resources, overlap, rng):
         name=name, # goal name
         resource=rng.choices(resources, weights=weights, k=1)[0], # The selected resource identifier
         demand=rng.uniform(0.2, 1.0), # Random float between 0.2 and 1.0, intensity or amount of resource needed
-        exclusive=(rng.random() < 0.18), # Boolean, True with 18% probability, if True, the goal requires exclusive access to the resource
-        max_latency=(rng.choice([2.0, 3.0, 4.0]) if rng.random() < 0.45 else None), # Either None (55% chance) or one of [2.0, 3.0, 4.0] (45% chance), maximum allowed response time
-        max_staleness=(rng.choice([10.0, 15.0, 20.0]) if rng.random() < 0.30 else None), # Either None (70% chance) or one of [10.0, 15.0, 20.0] (30% chance), maximum allowed age of data / state
+        exclusive=(rng.random() < REQ_MIX["exclusive"]), # Boolean, True with 18% probability, if True, the goal requires exclusive access to the resource
+        max_latency=(rng.choice([2.0, 3.0, 4.0]) if rng.random() < REQ_MIX["latency"] else None), # Either None (55% chance) or one of [2.0, 3.0, 4.0] (45% chance), maximum allowed response time
+        max_staleness=(rng.choice([10.0, 15.0, 20.0]) if rng.random() < REQ_MIX["freshness"] else None), # Either None (70% chance) or one of [10.0, 15.0, 20.0] (30% chance), maximum allowed age of data / state
         degrades_freshness=(rng.random() < 0.10), # Boolean, True with 10% probability, indicates whether the goal gradually tolerates stale information
         # ~30% of goals only fire during emergencies (e.g. fire response):
         phase=("emergency" if rng.random() < 0.30 else "normal"), # goal status
@@ -730,6 +741,270 @@ def exp_false_negative_analysis(seeds, levels=DISCLOSURE_LEVELS, csv_path="resul
     return rows
 
 
+# ===========================================================================
+#  RQ4 (revision): disclosure granularity -- every subset of {E, L, F}
+# ===========================================================================
+# E = exclusivity, L = latency bound, F = freshness bound.
+# The freshness side-effect (degrades_freshness) is a resource-effect rule,
+# never a disclosed requirement, so it stays visible in every combination.
+
+REQUIREMENT_FIELDS = {"E": "exclusive", "L": "max_latency", "F": "max_staleness"}
+DISCLOSURE_COMBINATIONS = ("none", "E", "L", "F", "E+L", "E+F", "L+F", "E+L+F")
+
+# Workload mixes: probability that a goal carries each requirement type.
+WORKLOAD_MIXES = {
+    "default":         {"exclusive": 0.18, "latency": 0.45, "freshness": 0.30},
+    "balanced":        {"exclusive": 0.30, "latency": 0.30, "freshness": 0.30},
+    "freshness-heavy": {"exclusive": 0.18, "latency": 0.30, "freshness": 0.45},
+}
+
+
+def project_combination(g, combo):
+    """
+    Fragment of goal g when only the requirement types in `combo` are disclosed.
+    'none' publishes nothing; 'E+L+F' is equivalent to 'full'; 'E+L' to 'coarse'.
+    """
+    if combo == "none":
+        return None
+    disclosed = set(combo.split("+"))
+    view = dict(g)
+    for key, field in REQUIREMENT_FIELDS.items():
+        if key not in disclosed:
+            view[field] = False if field == "exclusive" else None
+    return view
+
+
+def detect_combination(goals_on_r, combo):
+    views = [project_combination(g, combo) for g in goals_on_r]
+    views = [v for v in views if v is not None]
+    return _sat_conflict(views)
+
+
+def witness_types(goals_on_r):
+    """
+    Requirement types that, disclosed ALONE, already establish the conflict.
+    Used to explain which information each oracle conflict depends on.
+    """
+    return {k for k in ("E", "L", "F") if detect_combination(goals_on_r, k)}
+
+
+def exp_disclosure_combinations(seeds, mixes=WORKLOAD_MIXES,
+                                combos=DISCLOSURE_COMBINATIONS,
+                                csv_path="results/rq4_disclosure_combinations.csv"):
+    """
+    For each workload mix and each subset of disclosed requirement types,
+    score the projection detector against the FIXED oracle (full goals).
+    Same seeds, federations and oracle verdicts for every combination.
+    """
+    print("\n=== RQ4: disclosure granularity (all combinations of E, L, F) ===")
+    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+    saved = dict(REQ_MIX)
+    rows = []
+    for mix_name, mix in mixes.items():
+        REQ_MIX.clear(); REQ_MIX.update(mix)
+        counts = {c: dict(tp=0, fp=0, fn=0, tn=0) for c in combos}
+        n_conf = 0
+        witnesses = {"E only": 0, "L only": 0, "F only": 0, "several": 0, "joint only": 0}
+        for seed in seeds:
+            orgs, resources = organization_generator(4, 6, 6, "Medium", seed)
+            goals = active_goals(orgs, "normal")
+            for r, gs in by_resource(goals, resources).items():
+                if len(gs) < 2:
+                    continue  # not an interaction point
+                truth = detect_oracle(gs)
+                if truth:
+                    n_conf += 1
+                    w = witness_types(gs)
+                    if len(w) == 0:
+                        witnesses["joint only"] += 1
+                    elif len(w) > 1:
+                        witnesses["several"] += 1
+                    else:
+                        witnesses[f"{next(iter(w))} only"] += 1
+                for c in combos:
+                    pred = detect_combination(gs, c)
+                    key = ("tp" if pred else "fn") if truth else ("fp" if pred else "tn")
+                    counts[c][key] += 1
+        print(f"\n-- workload mix: {mix_name} {mix}  (oracle conflicts: {n_conf})")
+        print(f"   conflicts established by a single type alone: {witnesses}")
+        for c in combos:
+            m = metrics(counts[c])
+            rows.append(dict(mix=mix_name, combination=c, **counts[c], **m))
+            print(f"   {c:6s} TP={counts[c]['tp']:4d} FN={counts[c]['fn']:4d} "
+                  f"FP={counts[c]['fp']:3d} TN={counts[c]['tn']:3d} | "
+                  f"TPR={m['tpr']:.2f} FPR={m['fpr']:.2f} F1={m['f1']:.2f}")
+        rows.append(dict(mix=mix_name, combination="#witness", **witnesses,
+                         oracle_conflicts=n_conf))
+    REQ_MIX.clear(); REQ_MIX.update(saved)
+    with open(csv_path, "w", newline="") as f:
+        keys = sorted({k for r in rows for k in r})
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader(); writer.writerows(rows)
+    print("wrote", csv_path)
+    return [r for r in rows if r["combination"] != "#witness"]
+
+
+def plot_disclosure_combinations(rows, path, mixes=tuple(WORKLOAD_MIXES),
+                                 combos=DISCLOSURE_COMBINATIONS):
+    """
+    RQ4: recall of the projection detector per disclosed combination and workload mix.
+    """
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    plt.figure(figsize=(6.4, 2.8))
+    width = 0.8 / len(mixes)
+    colors = ["#1f77b4", "#ff7f0e", "#2ca02c"]
+    for i, mix in enumerate(mixes):
+        vals = [next(r["tpr"] for r in rows if r["mix"] == mix and r["combination"] == c)
+                for c in combos]
+        xs = [k + (i - (len(mixes) - 1) / 2) * width for k in range(len(combos))]
+        plt.bar(xs, vals, width=width, label=mix, color=colors[i % len(colors)])
+    plt.xticks(range(len(combos)), combos, fontsize=10)
+    plt.yticks(fontsize=10)
+    plt.xlabel("disclosed requirement types (E: exclusivity, L: latency, F: freshness)",
+               fontsize=10)
+    plt.ylabel("recall (TPR)", fontsize=10)
+    plt.ylim(0, 1.05)
+    plt.legend(title=None, fontsize=9, loc="lower center", bbox_to_anchor=(0.5, 1.0),
+               ncol=3, frameon=False, handlelength=1.2,
+               labels=[f"{m} mix" for m in mixes])
+    plt.grid(True, alpha=0.3, axis="y")
+    plt.tight_layout()
+    plt.savefig(path, dpi=200); plt.close(); print("wrote", path)
+
+
+# ===========================================================================
+#  RQ5 (revision): priority grounding
+# ===========================================================================
+# Each active goal receives a criticality on a common 5-point scale (the oracle
+# view). Requests carry a DECLARED priority (normal / high) that organizations
+# set themselves and tend to inflate. Criticality and declared priority are
+# drawn from a separate RNG so that RQ1-RQ4 federations are unchanged.
+
+CRIT_LEVELS = (1, 2, 3, 4, 5)
+TIER_THRESHOLD = 4                     # coarse tiers: safety-critical (>=4) vs operational
+INFLATION = 0.5                        # P(declare "high") for a goal with criticality < 4
+CRIT_DISCLOSURES = ("none", "coarse", "full", "mixed")
+
+
+def assign_criticality(orgs, seed, inflation=INFLATION):
+    rng = random.Random(100_000 + seed)
+    for o in orgs:
+        for g in o["goals"]:
+            g["criticality"] = rng.choice(CRIT_LEVELS)
+            g["declared"] = "high" if (g["criticality"] >= TIER_THRESHOLD
+                                       or rng.random() < inflation) else "normal"
+
+
+def disclosed_criticality(g, level):
+    """
+    What the middleware learns about the criticality of the goal a request serves.
+    """
+    if level == "none":
+        return None                                    # no serves / criticality statement
+    if level == "full":
+        return ("exact", g["criticality"])
+    return ("tier", 1 if g["criticality"] >= TIER_THRESHOLD else 0)   # coarse
+
+
+def compare(a, b):
+    """
+    Order two disclosed criticalities: +1 (a first), -1 (b first),
+    0 (equal, i.e. a tie is established), None (unresolved).
+    """
+    if a is None or b is None:
+        return None
+    if a[0] == "exact" and b[0] == "exact":
+        return (a[1] > b[1]) - (a[1] < b[1])
+    ta = a[1] if a[0] == "tier" else (1 if a[1] >= TIER_THRESHOLD else 0)
+    tb = b[1] if b[0] == "tier" else (1 if b[1] >= TIER_THRESHOLD else 0)
+    return (ta > tb) - (ta < tb) if ta != tb else None
+
+
+def surface_compare(g, h):
+    """Surface-only: declared priorities; equal declarations stay unresolved."""
+    rank = {"normal": 0, "high": 1}
+    a, b = rank[g["declared"]], rank[h["declared"]]
+    return (a > b) - (a < b) if a != b else None
+
+
+def competing_pairs(gs, capacity):
+    """Cross-organization request pairs on a resource where requests compete."""
+    if len(gs) < 2:
+        return []
+    if not (detect_surface(gs, capacity) or _sat_conflict(gs)):
+        return []
+    return [(gs[i], gs[j]) for i in range(len(gs)) for j in range(i + 1, len(gs))
+            if gs[i]["org"] != gs[j]["org"]]
+
+
+def exp_priority_grounding(seeds, inflation=INFLATION, capacity=2.0,
+                           csv_path="results/rq5_priority_grounding.csv"):
+    """
+    Score each prioritization condition against the oracle ordering (true
+    criticality). For oracle-ordered pairs: correct / incorrect / unresolved.
+    Oracle ties are reported separately (established tie / ordered / unresolved).
+    """
+    print("\n=== RQ5: priority grounding ===")
+    os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
+    conds = ("surface",) + tuple(f"projection-{l}" for l in CRIT_DISCLOSURES)
+    res = {c: {"all": dict(correct=0, incorrect=0, unresolved=0),
+               "same_declared": dict(correct=0, incorrect=0, unresolved=0),
+               "ties": dict(tie=0, ordered=0, unresolved=0)} for c in conds}
+    n_pairs = n_ordered = n_same = n_ties = 0
+    for seed in seeds:
+        orgs, resources = organization_generator(4, 6, 6, "Medium", seed)
+        assign_criticality(orgs, seed, inflation)
+        mixed_rng = random.Random(200_000 + seed)
+        org_level = {o["name"]: mixed_rng.choice(("none", "coarse", "full")) for o in orgs}
+        goals = active_goals(orgs, "normal")
+        for r, gs in by_resource(goals, resources).items():
+            for g, h in competing_pairs(gs, capacity):
+                n_pairs += 1
+                truth = (g["criticality"] > h["criticality"]) - (g["criticality"] < h["criticality"])
+                same = g["declared"] == h["declared"]
+                preds = {"surface": surface_compare(g, h)}
+                for lv in CRIT_DISCLOSURES:
+                    if lv == "mixed":
+                        a = disclosed_criticality(g, org_level[g["org"]])
+                        b = disclosed_criticality(h, org_level[h["org"]])
+                    else:
+                        a, b = disclosed_criticality(g, lv), disclosed_criticality(h, lv)
+                    preds[f"projection-{lv}"] = compare(a, b)
+                if truth == 0:
+                    n_ties += 1
+                    for c, p in preds.items():
+                        res[c]["ties"]["unresolved" if p is None else ("tie" if p == 0 else "ordered")] += 1
+                    continue
+                n_ordered += 1
+                n_same += same
+                for c, p in preds.items():
+                    out = "unresolved" if p in (None, 0) else ("correct" if p == truth else "incorrect")
+                    res[c]["all"][out] += 1
+                    if same:
+                        res[c]["same_declared"][out] += 1
+    print(f"competing pairs: {n_pairs}  (oracle-ordered: {n_ordered}, "
+          f"of which identical declared priority: {n_same}; oracle ties: {n_ties})")
+    rows = []
+    for c in conds:
+        a, s, t = res[c]["all"], res[c]["same_declared"], res[c]["ties"]
+        pa = {k: v / n_ordered for k, v in a.items()}
+        ps = {k: v / n_same for k, v in s.items()} if n_same else {}
+        rows.append(dict(condition=c, inflation=inflation,
+                         **{f"ordered_{k}": round(v, 4) for k, v in pa.items()},
+                         **{f"same_declared_{k}": round(v, 4) for k, v in ps.items()},
+                         **{f"ties_{k}": v for k, v in t.items()},
+                         n_ordered=n_ordered, n_same_declared=n_same, n_ties=n_ties))
+        print(f"{c:18s} ordered pairs: correct={pa['correct']:.2f} incorrect={pa['incorrect']:.2f} "
+              f"unresolved={pa['unresolved']:.2f} | same declared: correct={ps.get('correct', 0):.2f} "
+              f"incorrect={ps.get('incorrect', 0):.2f} unresolved={ps.get('unresolved', 0):.2f} | "
+              f"ties: {t}")
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+        writer.writeheader(); writer.writerows(rows)
+    print("wrote", csv_path)
+    return rows
+
+
 # =====================
 #  Plots (one per RQ)
 # =====================
@@ -1075,7 +1350,7 @@ if __name__ == "__main__":
     plot_scarcity_f1(s1, "plots/plot_rq2_f1.png")
     plot_scarcity_tpr_fpr(s1, "plots/plot_rq2_tpr_fpr.png")
     plot_scale(s2, "plots/plot_rq3_scale.png")
-    plot_disclosure_bars(s3, "plots/plot_rq4_disclosure_bars.png")
+    plot_disclosure_bars(s3, "plots/plot_rq4_disclosure_bars_2.png")
 
     # ---- printable demos on one example federation ------------------
     print("\n=========================================================")
@@ -1102,3 +1377,13 @@ if __name__ == "__main__":
         range(40),
         csv_path="results/scenario2_false_negatives.csv",
     )
+
+    # ---- RQ4: disclosure granularity (all subsets of E, L, F; three workload mixes)
+    s4 = exp_disclosure_combinations(range(40))
+    plot_disclosure_combinations(s4, "plots/plot_rq4_combinations.png")
+
+    # ---- RQ5: priority grounding (inflation 0.5 is the configuration reported
+    # in the paper; 0.0 and 1.0 are the sensitivity checks mentioned in the text)
+    for inflation in (0.5, 0.0, 1.0):
+        exp_priority_grounding(range(40), inflation=inflation,
+                               csv_path=f"results/rq5_priority_grounding_inflation{inflation}.csv")

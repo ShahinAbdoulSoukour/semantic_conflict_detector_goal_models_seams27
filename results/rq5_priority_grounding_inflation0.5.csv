@@ -1,0 +1,6 @@
+condition,inflation,ordered_correct,ordered_incorrect,ordered_unresolved,same_declared_correct,same_declared_incorrect,same_declared_unresolved,ties_tie,ties_ordered,ties_unresolved,n_ordered,n_same_declared,n_ties
+surface,0.5,0.3623,0.0997,0.538,0.0,0.0,1.0,0,42,121,632,340,163
+projection-none,0.5,0.0,0.0,1.0,0.0,0.0,1.0,0,0,163,632,340,163
+projection-coarse,0.5,0.5997,0.0,0.4003,0.5706,0.0,0.4294,0,0,163,632,340,163
+projection-full,0.5,1.0,0.0,0.0,1.0,0.0,0.0,163,0,0,632,340,163
+projection-mixed,0.5,0.3797,0.0,0.6203,0.3853,0.0,0.6147,21,0,142,632,340,163
